@@ -1,0 +1,178 @@
+
+-- ==========================================
+-- 肺癌術後居家傷口照護：資料庫
+-- ==========================================
+
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  display_name text not null default '',
+  role text not null default 'patient'
+    check (role in ('patient','staff')),
+  created_at timestamptz default now()
+);
+
+create table public.wound_records (
+  id uuid primary key default gen_random_uuid(),
+  patient_id uuid not null references public.profiles(id),
+  record_date date not null default current_date,
+  pain integer not null check (pain between 0 and 10),
+  appearance text not null,
+  fever text,
+  dressing text,
+  notes text,
+  photo_path text,
+  created_at timestamptz default now()
+);
+
+create table public.messages (
+  id uuid primary key default gen_random_uuid(),
+  patient_id uuid not null references public.profiles(id),
+  question text not null,
+  reply text,
+  replied_at timestamptz,
+  created_at timestamptz default now()
+);
+
+-- 自動建立病人帳號資料
+create or replace function public.create_profile()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles(id, display_name, role)
+  values (
+    new.id,
+    coalesce(new.raw_user_meta_data->>'display_name',''),
+    'patient'
+  );
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+
+create trigger on_auth_user_created
+after insert on auth.users
+for each row execute procedure public.create_profile();
+
+-- 醫事人員身分驗證
+create or replace function public.is_staff()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.profiles
+    where id = (select auth.uid())
+    and role = 'staff'
+  );
+$$;
+
+grant execute on function public.is_staff() to authenticated;
+
+-- 啟用 RLS
+alter table public.profiles enable row level security;
+alter table public.wound_records enable row level security;
+alter table public.messages enable row level security;
+
+-- 清除舊政策
+drop policy if exists "profile_read" on public.profiles;
+drop policy if exists "record_read" on public.wound_records;
+drop policy if exists "record_insert" on public.wound_records;
+drop policy if exists "message_read" on public.messages;
+drop policy if exists "message_insert" on public.messages;
+drop policy if exists "message_staff_reply" on public.messages;
+
+-- 病人只能查看自己的個人資料，醫事人員可以查看病人清單
+create policy "profile_read"
+on public.profiles for select
+to authenticated
+using (
+  id = (select auth.uid())
+  or public.is_staff()
+);
+
+-- 病人只能新增自己的傷口紀錄
+create policy "record_insert"
+on public.wound_records for insert
+to authenticated
+with check (
+  patient_id = (select auth.uid())
+  and not public.is_staff()
+);
+
+-- 病人只能看自己的紀錄，醫事人員可看全部
+create policy "record_read"
+on public.wound_records for select
+to authenticated
+using (
+  patient_id = (select auth.uid())
+  or public.is_staff()
+);
+
+-- 病人新增自己的問題
+create policy "message_insert"
+on public.messages for insert
+to authenticated
+with check (
+  patient_id = (select auth.uid())
+  and not public.is_staff()
+);
+
+-- 讀取自己的訊息或醫事人員讀取全部
+create policy "message_read"
+on public.messages for select
+to authenticated
+using (
+  patient_id = (select auth.uid())
+  or public.is_staff()
+);
+
+-- 只有醫事人員可以回覆
+grant update (reply, replied_at)
+on public.messages to authenticated;
+
+create policy "message_staff_reply"
+on public.messages for update
+to authenticated
+using (public.is_staff())
+with check (public.is_staff());
+
+-- 私人照片空間
+insert into storage.buckets (id,name,public)
+values ('wound-photos','wound-photos',false)
+on conflict (id) do nothing;
+
+drop policy if exists "photo_upload" on storage.objects;
+drop policy if exists "photo_read" on storage.objects;
+
+create policy "photo_upload"
+on storage.objects for insert
+to authenticated
+with check (
+  bucket_id = 'wound-photos'
+  and (storage.foldername(name))[1] = (select auth.uid())::text
+  and not public.is_staff()
+);
+
+create policy "photo_read"
+on storage.objects for select
+to authenticated
+using (
+  bucket_id = 'wound-photos'
+  and (
+    (storage.foldername(name))[1] = (select auth.uid())::text
+    or public.is_staff()
+  )
+);
+
+-- 啟用即時同步
+alter publication supabase_realtime
+add table public.wound_records;
+
+alter publication supabase_realtime
+add table public.messages;
